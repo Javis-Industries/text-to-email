@@ -127,6 +127,64 @@ Two route modes are supported:
 | `forward_email`  | `{"mode":"forward_email","email":"jdoe@acme.com"}`| Forward the message (with any MMS images) to `email` via Mailgun.         |
 | `auto_reply`     | `{"mode":"auto_reply","reply_text":"Thanks!"}`    | Reply to the sender with `reply_text` via the carrier that delivered it. |
 
+A `forward_email` route with only `email` uses the built-in layout: a short
+HTML note with the sender, the time, the message, and any images. The subject
+is `New SMS from <sender>` and the From name is `SMS Alerts`.
+
+## Customizing the forwarded email
+
+Branding is optional and lives in the same KV namespace. Add any of these
+fields to a `forward_email` route:
+
+| Field       | What it changes                                                                 |
+| ----------- | ------------------------------------------------------------------------------- |
+| `template`  | Id of an HTML fragment stored at `template:<id>`. Shared by any route that names it. |
+| `subject`   | Subject line. May include placeholders.                                        |
+| `from_name` | Display name on the From header. The address stays `FROM_EMAIL`.               |
+
+```json
+{"mode":"forward_email","email":"jdoe@acme.com","template":"javis","subject":"SMS for Javis from {{from}}","from_name":"Javis Industries"}
+```
+
+The `template:javis` value is the HTML fragment itself, not JSON:
+
+```html
+<p><img src="https://cdn.example/logo.png" alt="Javis Industries" width="160"></p>
+<h2>New SMS received</h2>
+<p><strong>From:</strong> {{from}}</p>
+<p><strong>Received at:</strong> {{received_at}}</p>
+<p>{{text}}</p>
+{{media}}
+<p>Questions about this message? Email support@example.com.</p>
+```
+
+Placeholders:
+
+| Token             | Inserts                                              |
+| ----------------- | ---------------------------------------------------- |
+| `{{from}}`        | Sender number                                        |
+| `{{to}}`          | Your number                                          |
+| `{{received_at}}` | Timestamp in America/Chicago                         |
+| `{{text}}`        | SMS body                                             |
+| `{{media}}`       | MMS images, or nothing when the message has none    |
+
+`{{from}}`, `{{to}}`, `{{received_at}}`, and `{{text}}` are HTML-escaped.
+`{{media}}` is HTML produced by the Worker. A logo or support sentence is
+ordinary static HTML in the fragment, so it is the same on every message.
+
+Template ids are 1–64 characters: letters, digits, `_`, and `-`. The fragment
+is limited to 50,000 characters. `<script>`, iframes, `<link>`, `<meta>`,
+`<base>`, `javascript:` URLs, `@import`, and inline event handlers are
+rejected. If the id is unknown, the fragment is missing, or those checks fail,
+the Worker logs the reason and sends the built-in layout instead. `subject`
+and `from_name` are checked on their own: a bad value falls back to the
+built-in subject or `SMS Alerts`, and a valid one still applies when the
+HTML template falls back.
+
+The plain-text part of a custom email is the template with tags removed, so
+the support line is included there too. Routes that do not set `template`
+keep the original plain-text body.
+
 Email forwarding is carrier-independent (Mailgun only). Auto-replies are sent
 back through the carrier that delivered the inbound message — the receiving
 number's webhook path (`/` or `/telnyx` for Telnyx, `/twilio` for Twilio) selects
@@ -136,3 +194,4 @@ which carrier sends the reply, so no route-level carrier config is needed.
 | -------------------- | ---------------------------------------------------- |
 | `route:+11234567890` | `{"mode":"forward_email","email":"jdoe@acme.com"}`   |
 | `route:+18005551212` | `{"mode":"auto_reply","reply_text":"Leave a message"}`|
+| `template:javis`     | HTML fragment referenced by `"template":"javis"`     |
