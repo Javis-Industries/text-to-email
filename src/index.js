@@ -463,10 +463,10 @@ async function processMedia(media, provider, env) {
         ),
       );
       const dataUri = `data:${resolvedType};base64,${base64Image}`;
-      mediaHtml += `<p><strong>Image:</strong><br><img src="${dataUri}" alt="MMS Image" style="max-width: 300px;"></p>`;
+      mediaHtml += `<img src="${dataUri}" alt="" style="display:block;max-width:100%;margin-top:12px;border:0;">`;
     } catch (error) {
       console.error("Failed to fetch media:", error);
-      mediaHtml += `<p><strong>Image:</strong> Failed to load ${escapeHtml(item.url)}</p>`;
+      mediaHtml += `<p style="margin:12px 0 0;font-size:13px;line-height:20px;color:#6B7280;">Failed to load ${escapeHtml(item.url)}</p>`;
     }
   }
   return mediaHtml;
