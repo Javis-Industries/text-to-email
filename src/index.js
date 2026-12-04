@@ -31,6 +31,18 @@
  *   }
  */
 
+import {
+  buildDefaultHtml,
+  buildDefaultText,
+  escapeHtml,
+  htmlToPlainText,
+  renderFromHeader,
+  renderHtmlTemplate,
+  renderSubject,
+  templateKey,
+  validateTemplate,
+} from "./email.js";
+
 const ROUTE_KEY_PREFIX = "route:";
 const E164_MIN_DIGITS = 8;
 const E164_MAX_DIGITS = 15;
@@ -243,40 +255,67 @@ async function getRoute(env, toPhone) {
 // Email composition + Mailgun send (carrier-independent)
 // ---------------------------------------------------------------------------
 
-function buildEmailHtml(fromPhone, friendlyDate, text, mediaHtml) {
-  return `<h2>New SMS Received</h2>
-<p><strong>From:</strong> ${fromPhone}</p>
-<p><strong>Received at:</strong> ${friendlyDate}</p>
-<p><strong>Message:</strong> ${text}</p>
-${mediaHtml}`;
+// Load a custom HTML fragment for this route. Missing and rejected templates
+// return null so the caller can send the built-in layout instead.
+async function loadCustomTemplate(env, templateId) {
+  if (templateId == null || templateId === "") return null;
+  const key = templateKey(templateId);
+  if (!key) {
+    console.error(`Invalid email template id: ${templateId}`);
+    return null;
+  }
+  const html = await env.NUMBER_TO_EMAIL.get(key);
+  if (html == null) {
+    console.error(`Email template not found: ${key}`);
+    return null;
+  }
+  const error = validateTemplate(html);
+  if (error) {
+    console.error(`Email template ${key} rejected: ${error}`);
+    return null;
+  }
+  return html;
 }
 
-function buildEmailText(fromPhone, friendlyDate, text) {
-  return `New SMS Received\nFrom: ${fromPhone}\nReceived at: ${friendlyDate}\nMessage: ${text}`;
+function buildForwardedEmail(env, route, message, friendlyDate, mediaHtml, templateHtml) {
+  const plain = {
+    from: message.from,
+    to: message.to,
+    received_at: friendlyDate,
+    text: message.text,
+  };
+  const escaped = {
+    from: escapeHtml(plain.from),
+    to: escapeHtml(plain.to),
+    received_at: escapeHtml(plain.received_at),
+    text: escapeHtml(plain.text),
+  };
+
+  const html = templateHtml
+    ? renderHtmlTemplate(templateHtml, escaped, mediaHtml)
+    : buildDefaultHtml({ ...escaped, media: mediaHtml });
+
+  return {
+    from: renderFromHeader(route.from_name, env.FROM_EMAIL),
+    subject: renderSubject(route.subject, plain),
+    html,
+    text: templateHtml ? htmlToPlainText(html) : buildDefaultText(plain),
+  };
 }
 
 // Send an email via Mailgun with the SMS details and any embedded media.
-async function sendMailgunEmail(
-  env,
-  toEmail,
-  fromPhone,
-  friendlyDate,
-  text,
-  mediaHtml,
-) {
+async function sendMailgunEmail(env, toEmail, email) {
   if (!toEmail) {
     console.error("Missing recipient email for forward_email route");
     return;
   }
-  const html = buildEmailHtml(fromPhone, friendlyDate, text, mediaHtml);
-  const plainText = buildEmailText(fromPhone, friendlyDate, text);
 
   const mailgunData = {
-    from: `SMS Alerts <${env.FROM_EMAIL}>`,
+    from: email.from,
     to: toEmail,
-    subject: `New SMS from ${fromPhone}`,
-    html,
-    text: plainText,
+    subject: email.subject,
+    html: email.html,
+    text: email.text,
     "o:tag": "sms_forward",
   };
 
@@ -380,7 +419,14 @@ async function sendReply(env, message, replyText) {
 
 // Fetch each image attachment and convert it to a base64 data URI for inline
 // embedding. Non-image attachments are skipped. Carrier-agnostic: works off
-// the normalized media list.
+// the normalized media list. The media type is reduced to a token so a
+// hostile Content-Type cannot break out of the <img> tag.
+function imageMediaType(value) {
+  if (typeof value !== "string") return null;
+  const match = /^image\/[a-z0-9.+-]+/i.exec(value.trim());
+  return match ? match[0].toLowerCase() : null;
+}
+
 async function processMedia(media, provider, env) {
   let mediaHtml = "";
   // Twilio media URLs require HTTP Basic auth since July 2023; a plain fetch
@@ -397,8 +443,8 @@ async function processMedia(media, provider, env) {
     if (!item.url) continue;
     // Prefer the content type from the webhook; when absent (Twilio sometimes
     // omits it) fall back to the response Content-Type after fetching.
-    const contentType = item.contentType || "";
-    if (contentType && !contentType.startsWith("image/")) continue;
+    const contentType = imageMediaType(item.contentType);
+    if (item.contentType && !contentType) continue;
     try {
       const response = await fetch(
         item.url,
@@ -406,8 +452,8 @@ async function processMedia(media, provider, env) {
       );
       if (!response.ok) continue;
       const resolvedType =
-        contentType || response.headers.get("Content-Type") || "";
-      if (!resolvedType.startsWith("image/")) continue;
+        contentType || imageMediaType(response.headers.get("Content-Type"));
+      if (!resolvedType) continue;
 
       const arrayBuffer = await response.arrayBuffer();
       const base64Image = btoa(
@@ -417,10 +463,10 @@ async function processMedia(media, provider, env) {
         ),
       );
       const dataUri = `data:${resolvedType};base64,${base64Image}`;
-      mediaHtml += `<p><strong>Image:</strong><br><img src="${dataUri}" alt="MMS Image" style="max-width: 300px;"></p>`;
+      mediaHtml += `<img src="${dataUri}" alt="" style="display:block;max-width:100%;margin-top:12px;border:0;">`;
     } catch (error) {
       console.error("Failed to fetch media:", error);
-      mediaHtml += `<p><strong>Image:</strong> Failed to load ${item.url}</p>`;
+      mediaHtml += `<p style="margin:12px 0 0;font-size:13px;line-height:20px;color:#6B7280;">Failed to load ${escapeHtml(item.url)}</p>`;
     }
   }
   return mediaHtml;
@@ -524,14 +570,16 @@ export default {
         message.provider,
         env,
       );
-      await sendMailgunEmail(
+      const templateHtml = await loadCustomTemplate(env, route.template);
+      const email = buildForwardedEmail(
         env,
-        route.email,
-        message.from,
+        route,
+        message,
         friendlyDate,
-        message.text,
         mediaHtml,
+        templateHtml,
       );
+      await sendMailgunEmail(env, route.email, email);
     } else {
       console.error(`Unsupported route mode: ${route.mode}`);
     }
